@@ -656,7 +656,7 @@ async fn test_swap_overpay_underpay_fee() {
             cdk_integration_tests::standard_keyset_amounts(32),
             1,
             true,
-            None,
+            0,
         )
         .await
         .unwrap();
@@ -736,7 +736,7 @@ async fn test_mint_enforce_fee() {
             cdk_integration_tests::standard_keyset_amounts(32),
             1,
             true,
-            None,
+            0,
         )
         .await
         .unwrap();
@@ -1113,7 +1113,7 @@ async fn test_mint_change_with_fee_melt() {
             cdk_integration_tests::standard_keyset_amounts(32),
             1,
             true,
-            None,
+            0,
         )
         .await
         .unwrap();
@@ -2349,7 +2349,7 @@ async fn test_restore_after_keyset_rotation() {
     // Rotate the keyset — the original keyset becomes inactive
     let amounts: Vec<u64> = (0..32).map(|i| 2u64.pow(i)).collect();
 
-    mint.rotate_keyset(CurrencyUnit::Sat, amounts.clone(), 0, true, None)
+    mint.rotate_keyset(CurrencyUnit::Sat, amounts.clone(), 0, true, 0)
         .await
         .expect("Failed to rotate keyset");
 
@@ -2393,7 +2393,7 @@ async fn test_restore_from_expired_keyset() {
     // A legacy keyset ID does not commit to expiry, so the fixture can expire it
     // after signing without changing its identity or waiting on the clock.
     let mut keyset = mint
-        .rotate_keyset(CurrencyUnit::Sat, vec![1], 0, false, None)
+        .rotate_keyset(CurrencyUnit::Sat, vec![1], 0, false, 0)
         .await
         .expect("Failed to rotate keyset");
 
@@ -2416,12 +2416,12 @@ async fn test_restore_from_expired_keyset() {
     let mut tx = MintKeysDatabase::begin_transaction(store.as_ref())
         .await
         .unwrap();
-    keyset.final_expiry = Some(1);
+    keyset.final_expiry = 1;
     tx.add_keyset_info(keyset.clone()).await.unwrap();
     tx.commit().await.unwrap();
 
     // Rotation reloads the updated keyset info in both the signatory and mint.
-    mint.rotate_keyset(CurrencyUnit::Sat, vec![1], 0, true, None)
+    mint.rotate_keyset(CurrencyUnit::Sat, vec![1], 0, true, 0)
         .await
         .unwrap();
     assert!(mint
