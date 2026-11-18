@@ -355,6 +355,12 @@ impl<'a> MeltSaga<'a, Initial> {
 
         let keyset_policy = self.state_data.keyset_policy;
 
+        let signable_keyset_id = self
+            .wallet
+            .active_keyset_with_policy(keyset_policy)
+            .await
+            .map(|keyset| keyset.id);
+
         let all_keysets = self.wallet.keysets(keyset_policy).await?;
         let active_keyset_ids = all_keysets
             .iter()
@@ -452,12 +458,7 @@ impl<'a> MeltSaga<'a, Initial> {
             });
         }
 
-        let active_keyset_id = all_keysets
-            .iter()
-            .filter(|keyset| keyset.active.unwrap_or(false) && !keyset.is_expired())
-            .min_by_key(|keyset| keyset.input_fee_ppk)
-            .ok_or(Error::NoActiveKeyset)?
-            .id;
+        let active_keyset_id = signable_keyset_id?;
         let fee_and_amounts = keyset_fees_and_amounts
             .get(&active_keyset_id)
             .ok_or(Error::UnknownKeySet)?;
@@ -1583,9 +1584,9 @@ mod tests {
     use crate::nuts::{BlindSignature, PreMintSecrets};
     use crate::wallet::saga::new_compensations;
     use crate::wallet::test_utils::{
-        create_test_db, create_test_wallet_with_mock, make_inactive_keyset, mint_signing_keyset,
-        test_keyset, test_keyset_id, test_melt_quote, test_mint_url, test_proof_info,
-        MockMintConnector,
+        create_test_db, create_test_wallet_with_mock, make_expired_keyset, make_inactive_keyset,
+        mint_signing_keyset, test_keyset, test_keyset_id, test_melt_quote, test_mint_url,
+        test_proof_info, MockMintConnector,
     };
     use crate::wallet::MeltConfirmOptions;
     use crate::{Amount, Error};
@@ -1655,6 +1656,96 @@ mod tests {
             assert!(reserved_ys.insert(reserved[0].y));
         }
         assert_eq!(wallet.total_balance().await.unwrap(), Amount::ZERO);
+    }
+
+    /// A melt that has to swap needs a keyset the mint would sign outputs on,
+    /// and the cached verdict that none exists is not final: the mint does not
+    /// rotate an expired keyset itself, so an operator rotates behind it.
+    #[tokio::test]
+    async fn prepare_melt_requiring_a_swap_refreshes_a_stale_expired_active_keyset() {
+        let mut expired = make_expired_keyset();
+        expired.active = Some(true);
+        let spendable = make_inactive_keyset();
+
+        let db = create_test_db().await;
+        db.add_mint(test_mint_url(), None).await.unwrap();
+        db.update_proofs(
+            vec![test_proof_info(spendable.id, 8, test_mint_url())],
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        let mut quote = test_melt_quote();
+        quote.amount = Amount::from(3);
+        quote.fee_reserve = Amount::ZERO;
+        let quote_id = quote.id.clone();
+        db.add_melt_quote(quote).await.unwrap();
+
+        let mock = Arc::new(MockMintConnector::new());
+        mock.set_mint_keys_response(Ok(vec![expired.clone(), spendable.clone()]));
+        let wallet = create_test_wallet_with_mock(db, mock.clone()).await;
+        wallet.set_metadata_cache_ttl(None);
+        wallet
+            .keysets(KeysetLoadPolicy::CacheThenNetwork)
+            .await
+            .unwrap();
+
+        let rotated = test_keyset();
+        let mut deactivated = expired;
+        deactivated.active = Some(false);
+        mock.set_mint_keys_response(Ok(vec![deactivated, spendable, rotated.clone()]));
+
+        let cached = wallet
+            .keysets(KeysetLoadPolicy::CacheThenNetwork)
+            .await
+            .unwrap();
+        assert!(
+            cached.iter().all(|k| k.id != rotated.id),
+            "the cache has to still be stale for this to test anything"
+        );
+
+        let prepared = MeltSaga::new(&wallet)
+            .prepare(&quote_id, HashMap::new())
+            .await
+            .expect("the rotation the mint published is reachable");
+
+        assert!(!prepared.state_data.proofs_to_swap.is_empty());
+    }
+
+    /// A mint that really has only an expired active keyset is reported as
+    /// such, not as a wallet that holds no keys for an active one.
+    #[tokio::test]
+    async fn prepare_melt_requiring_a_swap_reports_expiry_when_the_mint_confirms_it() {
+        let mut expired = make_expired_keyset();
+        expired.active = Some(true);
+        let spendable = make_inactive_keyset();
+
+        let db = create_test_db().await;
+        db.add_mint(test_mint_url(), None).await.unwrap();
+        db.update_proofs(
+            vec![test_proof_info(spendable.id, 8, test_mint_url())],
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        let mut quote = test_melt_quote();
+        quote.amount = Amount::from(3);
+        quote.fee_reserve = Amount::ZERO;
+        let quote_id = quote.id.clone();
+        db.add_melt_quote(quote).await.unwrap();
+
+        let mock = Arc::new(MockMintConnector::new());
+        mock.set_mint_keys_response(Ok(vec![expired, spendable]));
+        let wallet = create_test_wallet_with_mock(db, mock).await;
+
+        assert!(matches!(
+            MeltSaga::new(&wallet)
+                .prepare(&quote_id, HashMap::new())
+                .await,
+            Err(Error::ExpiredKeyset)
+        ));
     }
 
     #[tokio::test]
