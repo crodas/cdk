@@ -869,13 +869,9 @@ impl<'a> MeltSaga<'a, Prepared> {
         );
 
         let keyset_policy = self.state_data.keyset_policy;
-        let active_keyset_id = self
-            .wallet
-            .active_keyset_with_policy(keyset_policy)
-            .await?
-            .id;
         let mut final_proofs = self.state_data.proofs.clone();
 
+        let mut swap_keyset_id = None;
         let mut swap_committed = false;
 
         // Handle proofs_to_swap based on skip_swap option
@@ -904,6 +900,12 @@ impl<'a> MeltSaga<'a, Prepared> {
                     .ok_or(Error::AmountOverflow)?;
                 let mut target_swap_amount =
                     needed.checked_add(input_fee).ok_or(Error::AmountOverflow)?;
+                let active_keyset_id = self
+                    .wallet
+                    .active_keyset_with_policy(keyset_policy)
+                    .await?
+                    .id;
+                swap_keyset_id = Some(active_keyset_id);
                 let swap_output_fees = self
                     .wallet
                     .get_keyset_fees_and_amounts_by_id_with_policy(active_keyset_id, keyset_policy)
@@ -981,6 +983,19 @@ impl<'a> MeltSaga<'a, Prepared> {
             return Err(Error::InsufficientFunds);
         }
 
+        let change_amount = proofs_total - quote_info.amount - actual_input_fee;
+
+        let output_keyset_id = match swap_keyset_id {
+            Some(id) => id,
+            None if change_amount > Amount::ZERO => {
+                self.wallet
+                    .active_keyset_with_policy(keyset_policy)
+                    .await?
+                    .id
+            }
+            None => self.wallet.split_basis_keyset(keyset_policy).await?.id,
+        };
+
         // Set proofs to Pending state before making melt request
         let final_proof_ys = final_proofs.ys()?;
         let existing_proofs = self
@@ -1025,11 +1040,8 @@ impl<'a> MeltSaga<'a, Prepared> {
         )
         .await;
 
-        // Calculate change accounting for input fees
-        let change_amount = proofs_total - quote_info.amount - actual_input_fee;
-
         let premint_secrets = if change_amount <= Amount::ZERO {
-            PreMintSecrets::new(active_keyset_id)
+            PreMintSecrets::new(output_keyset_id)
         } else {
             let num_secrets =
                 ((u64::from(change_amount) as f64).log2().ceil() as u64).max(1) as u32;
@@ -1037,13 +1049,13 @@ impl<'a> MeltSaga<'a, Prepared> {
             let new_counter = self
                 .wallet
                 .localstore
-                .increment_keyset_counter(&active_keyset_id, num_secrets)
+                .increment_keyset_counter(&output_keyset_id, num_secrets)
                 .await?;
 
             let count = new_counter - num_secrets;
 
             PreMintSecrets::from_seed_blank(
-                active_keyset_id,
+                output_keyset_id,
                 count,
                 &self.wallet.seed,
                 change_amount,
@@ -1054,7 +1066,7 @@ impl<'a> MeltSaga<'a, Prepared> {
         let counter_end = self
             .wallet
             .localstore
-            .increment_keyset_counter(&active_keyset_id, 0)
+            .increment_keyset_counter(&output_keyset_id, 0)
             .await?;
         let counter_start = counter_end.saturating_sub(premint_secrets.secrets.len() as u32);
 
@@ -2656,6 +2668,84 @@ mod tests {
             "melt refused after swap: {:?}",
             result.err()
         );
+    }
+
+    /// A melt whose inputs cover the quote exactly leaves no change, so it
+    /// builds no outputs and needs no keyset the mint would sign on.
+    #[tokio::test]
+    async fn exact_melt_without_change_does_not_need_a_signable_keyset() {
+        let mut free = mint_signing_keyset(0);
+        free.active = Some(false);
+        let mut expired = make_expired_keyset();
+        expired.active = Some(true);
+
+        let db = create_test_db().await;
+        db.update_proofs(vec![test_proof_info(free.id, 64, test_mint_url())], vec![])
+            .await
+            .unwrap();
+
+        let mut quote = test_melt_quote();
+        quote.amount = Amount::from(64);
+        quote.fee_reserve = Amount::ZERO;
+        let quote_id = quote.id.clone();
+        db.add_melt_quote(quote).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![expired, free]));
+        let wallet = create_test_wallet_with_mock(db, mock_client).await;
+
+        let prepared = MeltSaga::new(&wallet)
+            .prepare(&quote_id, HashMap::new())
+            .await
+            .unwrap();
+        assert!(prepared.state_data.proofs_to_swap.is_empty());
+
+        let requested = prepared
+            .request_melt_with_options(MeltConfirmOptions::default())
+            .await
+            .expect("a melt that signs nothing must not need a signable keyset");
+
+        assert!(requested.state_data.premint_secrets.is_empty());
+    }
+
+    /// Change does have to be signed, so the same wallet is refused once the
+    /// melt leaves a fee reserve to return.
+    #[tokio::test]
+    async fn melt_with_change_is_refused_when_no_keyset_can_sign_it() {
+        let mut free = mint_signing_keyset(0);
+        free.active = Some(false);
+        let mut expired = make_expired_keyset();
+        expired.active = Some(true);
+
+        let db = create_test_db().await;
+        db.update_proofs(vec![test_proof_info(free.id, 74, test_mint_url())], vec![])
+            .await
+            .unwrap();
+
+        let mut quote = test_melt_quote();
+        quote.amount = Amount::from(64);
+        quote.fee_reserve = Amount::from(10);
+        let quote_id = quote.id.clone();
+        db.add_melt_quote(quote).await.unwrap();
+
+        let mock_client = Arc::new(MockMintConnector::new());
+        mock_client.enable_mint_signing();
+        mock_client.set_mint_keys_response(Ok(vec![expired, free]));
+        let wallet = create_test_wallet_with_mock(db, mock_client).await;
+
+        let prepared = MeltSaga::new(&wallet)
+            .prepare(&quote_id, HashMap::new())
+            .await
+            .unwrap();
+        assert!(prepared.state_data.proofs_to_swap.is_empty());
+
+        let err = prepared
+            .request_melt_with_options(MeltConfirmOptions::default())
+            .await
+            .map(|_| ())
+            .expect_err("the mint has no keyset left to sign change on");
+        assert!(matches!(err, Error::ExpiredKeyset), "got: {err:?}");
     }
 
     /// Only the mint can tell that a keyset it still lists as active was
