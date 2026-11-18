@@ -16,7 +16,7 @@ use cashu::{
     Proofs, State,
 };
 use lightning::offers::offer::Offer;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tracing::instrument;
 use uuid::Uuid;
 
@@ -1299,7 +1299,7 @@ pub struct MintKeySetInfo {
     #[serde(default = "default_fee")]
     pub input_fee_ppk: u64,
     /// Final expiry, zero when the keyset has no final expiry
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_final_expiry")]
     pub final_expiry: u64,
     /// Issuer Version
     pub issuer_version: Option<IssuerVersion>,
@@ -1310,6 +1310,15 @@ impl MintKeySetInfo {
     pub fn is_expired(&self) -> bool {
         expiry_has_passed(self.final_expiry, unix_time())
     }
+}
+
+/// An earlier version of this crate held the field as an `Option<u64>`, so a
+/// record it encoded spells a missing expiry `null` where this one writes zero.
+fn deserialize_final_expiry<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<u64>::deserialize(deserializer)?.unwrap_or(0))
 }
 
 /// Default fee
@@ -1711,6 +1720,57 @@ mod tests {
     use cashu::Bolt11Invoice;
 
     use super::*;
+
+    fn keyset_info_json(final_expiry: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "id": "0094d5a774c40a32",
+            "unit": "sat",
+            "active": true,
+            "valid_from": 0,
+            "derivation_path": "m/0'/0'/0'",
+            "derivation_path_index": 0,
+            "amounts": [1, 2, 4],
+            "input_fee_ppk": 0,
+            "final_expiry": final_expiry,
+            "issuer_version": null,
+        })
+    }
+
+    /// A build that held the field as an `Option<u64>` wrote a missing expiry
+    /// as `null`, so its records have to keep loading.
+    #[test]
+    fn mint_keyset_info_reads_a_null_final_expiry_as_zero() {
+        let info: MintKeySetInfo =
+            serde_json::from_value(keyset_info_json(serde_json::Value::Null))
+                .expect("a null expiry is a keyset without one");
+
+        assert_eq!(info.final_expiry, 0);
+        assert!(!info.is_expired());
+    }
+
+    #[test]
+    fn mint_keyset_info_reads_an_absent_final_expiry_as_zero() {
+        let mut json = keyset_info_json(serde_json::Value::Null);
+        json.as_object_mut()
+            .expect("the fixture is an object")
+            .remove("final_expiry");
+
+        let info: MintKeySetInfo = serde_json::from_value(json).expect("the field is optional");
+
+        assert_eq!(info.final_expiry, 0);
+    }
+
+    #[test]
+    fn mint_keyset_info_round_trips_a_set_final_expiry() {
+        let info: MintKeySetInfo =
+            serde_json::from_value(keyset_info_json(serde_json::json!(1_896_187_313u64)))
+                .expect("an expiry timestamp is valid");
+        assert_eq!(info.final_expiry, 1_896_187_313);
+
+        let encoded = serde_json::to_value(&info).expect("the type serializes");
+        let decoded: MintKeySetInfo = serde_json::from_value(encoded).expect("it round trips");
+        assert_eq!(decoded, info);
+    }
 
     #[test]
     fn test_operation_new_mint_uses_uuid_v7() {
