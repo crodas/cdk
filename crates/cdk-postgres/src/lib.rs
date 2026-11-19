@@ -1,4 +1,8 @@
 //! CDK Postgres
+//!
+//! Every query goes out as a named prepared statement, so the endpoint must keep session
+//! state for those names: a direct connection and a session-mode pooler both work, and
+//! PgBouncer in transaction mode needs `max_prepared_statements` above zero.
 
 use std::fmt;
 

@@ -208,7 +208,7 @@ async fn cancelled_blocked_query(expire_cleanup: bool) {
     let task = tokio::spawn({
         let tx = tx.clone();
         async move {
-            tx.0.run(Scope::Transaction, move |c| {
+            tx.0.run(Scope::Transaction, move |c, _scope| {
                 Box::pin(async move {
                     c.query_one("SELECT pg_advisory_xact_lock($1)", &[&key])
                         .await
@@ -419,7 +419,7 @@ async fn close_waits_for_dirty_drop_rollback_and_rejects_new_checkouts() {
     let blocked = tokio::spawn({
         let tx = tx.clone();
         async move {
-            tx.0.run(Scope::Transaction, move |c| {
+            tx.0.run(Scope::Transaction, move |c, _scope| {
                 Box::pin(async move {
                     c.query_one("SELECT pg_advisory_xact_lock($1)", &[&key])
                         .await
@@ -470,4 +470,255 @@ async fn close_waits_for_dirty_drop_rollback_and_rejects_new_checkouts() {
         .unwrap();
     assert_eq!(backend.pool().status().size, 0);
     assert!(backend.acquire().await.is_err());
+}
+
+/// The literal is unique to one test, so counting the statements that carry it
+/// cannot match a statement another test left on the same connection.
+fn probe(literal: &str) -> Statement {
+    query(&format!("SELECT :probe WHERE '{literal}' = '{literal}'"))
+        .unwrap()
+        .bind("probe", "probe")
+}
+
+async fn cached_statements_like(conn: &PostgresConnection, pattern: &str) -> i64 {
+    match conn
+        .pluck(
+            query(
+                "SELECT count(*) FROM pg_prepared_statements
+                 WHERE statement LIKE :pattern AND from_sql = false",
+            )
+            .unwrap()
+            .bind("pattern", pattern),
+        )
+        .await
+        .unwrap()
+    {
+        Some(Value::Integer(n)) => n,
+        other => panic!("unexpected count: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn repeated_statement_is_parsed_once() {
+    let backend = backend_without_schema();
+    let conn = backend.acquire().await.unwrap();
+
+    for _ in 0..3 {
+        conn.fetch_one(probe("reuse_probe")).await.unwrap();
+    }
+
+    assert_eq!(
+        cached_statements_like(&conn, "%reuse_probe%").await,
+        1,
+        "three executions must leave one parsed statement on the connection"
+    );
+}
+
+#[tokio::test]
+async fn cached_statement_outlives_a_rolled_back_transaction() {
+    let backend = backend(None, 1);
+
+    let tx = backend
+        .acquire()
+        .await
+        .unwrap()
+        .begin_transaction()
+        .await
+        .unwrap();
+    tx.fetch_one(probe("rollback_probe")).await.unwrap();
+    tx.rollback().await.unwrap();
+
+    // The pool holds one connection, so this checkout is the same session.
+    let conn = backend.acquire().await.unwrap();
+    conn.fetch_one(probe("rollback_probe"))
+        .await
+        .expect("statement first parsed inside a rolled back transaction stays usable");
+
+    assert_eq!(
+        cached_statements_like(&conn, "%rollback_probe%").await,
+        1,
+        "a rollback must not deallocate the statement it parsed"
+    );
+}
+
+#[tokio::test]
+async fn variable_arity_statement_is_not_cached() {
+    let backend = backend_without_schema();
+    let conn = backend.acquire().await.unwrap();
+
+    for arity in 1..=3_i64 {
+        conn.pluck(
+            query(
+                "SELECT count(*) FROM unnest(ARRAY[:ids]::BIGINT[]) AS t(id)
+                 WHERE 'arity_probe' = 'arity_probe'",
+            )
+            .unwrap()
+            .bind_vec("ids", (1..=arity).collect::<Vec<_>>())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(
+        cached_statements_like(&conn, "%arity_probe%").await,
+        0,
+        "a set placeholder renders different SQL per call and must not be cached"
+    );
+}
+
+/// Drops the server-side statements without touching the cache that names them,
+/// which is what a pooler switching backends does to a checkout.
+async fn deallocate_all(conn: &PostgresConnection, scope: Scope) {
+    conn.run(scope, move |c, _scope| {
+        Box::pin(async move {
+            c.batch_execute("DEALLOCATE ALL")
+                .await
+                .map_err(database_error)
+        })
+    })
+    .await
+    .expect("DEALLOCATE ALL is allowed inside a transaction block");
+}
+
+#[tokio::test]
+async fn a_lost_statement_outside_a_transaction_reparses_in_place() {
+    let backend = backend(None, 1);
+    let conn = backend.acquire().await.unwrap();
+
+    conn.fetch_one(probe("reparse_probe")).await.unwrap();
+    deallocate_all(&conn, Scope::Autocommit).await;
+
+    conn.fetch_one(probe("reparse_probe"))
+        .await
+        .expect("an autocommit statement re-parses once its cached handle is gone");
+
+    drop(conn);
+    assert_eq!(
+        backend.pool().status().size,
+        1,
+        "a connection that recovered in place must stay in the pool"
+    );
+}
+
+#[tokio::test]
+async fn a_lost_statement_inside_a_transaction_discards_the_connection() {
+    let backend = backend(None, 1);
+
+    let conn = backend.acquire().await.unwrap();
+    conn.fetch_one(probe("discard_probe")).await.unwrap();
+    drop(conn);
+
+    let tx = backend
+        .acquire()
+        .await
+        .unwrap()
+        .begin_transaction()
+        .await
+        .unwrap();
+    deallocate_all(&tx.0, Scope::Transaction).await;
+
+    let err = tx
+        .fetch_one(probe("discard_probe"))
+        .await
+        .expect_err("the cached statement no longer exists on the server");
+    assert!(
+        matches!(&err, Error::Database(err) if err.is::<SessionStateLost>()),
+        "an aborted transaction must report the lost session, not the error of a retry \
+         that cannot run: {err:?}"
+    );
+
+    drop(tx);
+    assert_eq!(
+        backend.pool().status().size,
+        0,
+        "a connection whose session state was lost must leave the pool"
+    );
+}
+
+#[tokio::test]
+async fn a_statement_after_a_lost_session_keeps_the_connection_discarded() {
+    let backend = backend(None, 1);
+
+    let conn = backend.acquire().await.unwrap();
+    conn.fetch_one(probe("latch_probe")).await.unwrap();
+    drop(conn);
+
+    let tx = backend
+        .acquire()
+        .await
+        .unwrap()
+        .begin_transaction()
+        .await
+        .unwrap();
+    deallocate_all(&tx.0, Scope::Transaction).await;
+    tx.fetch_one(probe("latch_probe"))
+        .await
+        .expect_err("the cached statement no longer exists on the server");
+
+    let err = tx
+        .fetch_one(probe("latch_probe"))
+        .await
+        .expect_err("the server aborted this transaction with the first error");
+    assert!(
+        !matches!(&err, Error::Database(err) if err.is::<SessionStateLost>()),
+        "the second statement reports the aborted transaction, which is what used to \
+         clear the flag: {err:?}"
+    );
+
+    tx.rollback()
+        .await
+        .expect("ROLLBACK succeeds on an aborted transaction");
+    assert_eq!(
+        backend.pool().status().size,
+        0,
+        "a later statement must not return a session that lost its state to the pool"
+    );
+}
+
+/// Pins the contract a transaction-pooling deployment depends on: a session that
+/// loses its statements mid-transaction writes nothing, leaves the pool, and is
+/// replaced by a connection whose `search_path` the post-create hook has set.
+/// Both inserts render the same SQL on purpose, because only identical text hits
+/// the cache entry the second insert has to miss. Parse fails before the primary
+/// key can reject the duplicate, so a unique violation here means the cache held.
+#[tokio::test]
+async fn a_schema_scoped_pool_recovers_after_a_lost_session() {
+    let backend = database().await;
+    assert_eq!(count(&backend).await, 0);
+
+    let tx = backend
+        .acquire()
+        .await
+        .unwrap()
+        .begin_transaction()
+        .await
+        .unwrap();
+    tx.execute(query("INSERT INTO test VALUES (1)").unwrap())
+        .await
+        .unwrap();
+    deallocate_all(&tx.0, Scope::Transaction).await;
+
+    let err = tx
+        .execute(query("INSERT INTO test VALUES (1)").unwrap())
+        .await
+        .expect_err("the statement cached by the first insert is gone from the server");
+    assert!(
+        matches!(&err, Error::Database(err) if err.is::<SessionStateLost>()),
+        "a transaction cannot re-parse into work the server already abandoned, so the \
+         caller must learn the session is gone: {err:?}"
+    );
+
+    drop(tx);
+    assert_eq!(
+        backend.pool().status().size,
+        0,
+        "the session that lost its state must not be reused for the next checkout"
+    );
+    assert_eq!(
+        count(&backend).await,
+        0,
+        "the replacement connection resolves the unqualified name in the pool's schema, \
+         and the abandoned transaction committed nothing"
+    );
 }
